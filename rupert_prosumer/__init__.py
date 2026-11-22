@@ -6,11 +6,11 @@ from ._exports import RupertConfig, RupertLogger, __getattr__
 
 if TYPE_CHECKING:
 	from .rupert_prosumer import (
-		AdminInitializationCleanupError, AdminInitializationError, RupertProsumer,
+		AdminInitializationCleanupError, AdminInitializationError, ConfirmedDeliveryError, RupertProsumer,
 		RupertProsumerAdminClient
 	)
 
 __all__ = [
 	'RupertProsumer', 'RupertProsumerAdminClient', 'AdminInitializationCleanupError',
-	'AdminInitializationError', 'RupertConfig', 'RupertLogger',
+	'AdminInitializationError', 'ConfirmedDeliveryError', 'RupertConfig', 'RupertLogger',
 ]

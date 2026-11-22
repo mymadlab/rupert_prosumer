@@ -2,17 +2,66 @@
 Description: Parent module largely used to ensure a consistent
 interface for communicating with kafka
 """
+import asyncio
 import json
+import re
 import time
 from pathlib import Path
+from threading import Lock
 from beartype import beartype
-from confluent_kafka import Consumer, KafkaException
+from confluent_kafka import Consumer, KafkaException, Producer
 from confluent_kafka.aio import AIOProducer
 from confluent_kafka.admin import AdminClient, NewTopic
 from .rupert_config import RupertConfig
 from .rupert_logger import RupertLogger
 
-class RupertProsumer():
+
+def _validate_topic_argument(topic: str) -> None:
+	"""Keep topic keys and raw names safe for Kafka and log file names."""
+	if (len(topic) > 249 or topic in ('.', '..')
+			or re.fullmatch(r'[A-Za-z0-9._-]+', topic, flags=re.ASCII) is None):
+		raise ValueError("Topic key or name must contain only ASCII letters, digits, '.', '_' or '-'")
+
+
+def _check_committed_offsets(results) -> None:
+	"""Check the per-partition results returned by a synchronous Kafka commit."""
+	if not results:
+		raise RuntimeError("Kafka returned no committed offsets")
+	for partition in results:
+		if partition.error is not None:
+			raise RuntimeError(f"Kafka offset commit failed: {partition.error}")
+
+
+def _producer_config(connection: dict) -> dict:
+	"""Require acknowledgement from all in-sync replicas."""
+	config = dict(connection)
+	topic_config = config.get('default.topic.config', {})
+	if not isinstance(topic_config, dict):
+		raise TypeError("'default.topic.config' must be a dictionary")
+	found = False
+	for settings in (config, topic_config):
+		for key in ('acks', 'request.required.acks'):
+			if key in settings:
+				found = True
+				value = settings[key]
+				if type(value) not in (str, int) or value not in ('all', '-1', -1):
+					raise ValueError(f"{key} must be 'all' or -1")
+	if not found:
+		config['acks'] = 'all'
+	return config
+
+
+class ConfirmedDeliveryError(RuntimeError):
+	"""Kafka confirmed delivery, but a subsequent operation failed."""
+
+	def __init__(self, errors: list[BaseException]) -> None:
+		super().__init__("Kafka confirmed delivery, but post-delivery operations failed: "
+						 + "; ".join(str(error) for error in errors))
+		self.errors = tuple(errors)
+		self.delivery_confirmed = True
+
+
+class RupertProsumer():  # pylint: disable=too-many-instance-attributes
 	"""
 		Description: Parent class used by rupert prosumers.
 		Responsible for:
@@ -33,11 +82,14 @@ class RupertProsumer():
 		self.config_file = config_file
 		self.config = {}
 		self.__load_config()
-		self.__validate_config()
 		self.logger = None
 		self.consumer = None
 		self.close_consumer = False
+		self.__listen_lock = Lock()
+		self.__state_lock = Lock()
+		self.__has_listened = False
 		self.sensitive_trace_warning_logged = False
+		self.sensitive_error_warning_logged = False
 		self.consecutive_errors = {'count': 0, 'max': 5}
 
 	@beartype
@@ -60,6 +112,21 @@ class RupertProsumer():
 			from within process_event() or from another thread.
 		"""
 
+		_validate_topic_argument(topic)
+		if not self.__listen_lock.acquire(blocking=False):  # pylint: disable=consider-using-with
+			raise RuntimeError("A consumer is already listening on this instance")
+		try:
+			with self.__state_lock:
+				if self.__has_listened:
+					self.close_consumer = False
+					self.consecutive_errors['count'] = 0
+				self.__has_listened = True
+			self.__run_listener(topic)
+		finally:
+			self.__listen_lock.release()
+
+	def __run_listener(self, topic: str) -> None:
+		"""Set up and close resources for one listener run."""
 		logging_cfg = dict(self.config['logging'])
 		log_directory = logging_cfg.get('log_directory')
 		if log_directory:
@@ -81,17 +148,35 @@ class RupertProsumer():
 			finally:
 				self.close()
 
-	def __listen(self, topic: str) -> None:
-		"""Run the consumer loop with the configured logger."""
+	def __create_consumer(self, topic: str) -> str:
+		"""Validate delivery settings and subscribe before consuming."""
 		try:
 			topic_name = self.config['kafka']['topics'].get(topic, topic)
-			self.consumer = Consumer(self.config['kafka']['connection'] | self.config['kafka']['consumer'])
+			dlq = self.config['kafka'].get('dead_letter_topic')
+			if not isinstance(dlq, str) or not dlq.strip():
+				raise ValueError("kafka.dead_letter_topic must be a non-empty topic name")
+			dlq = self.config['kafka']['topics'].get(dlq, dlq)
+			if not isinstance(dlq, str) or not dlq.strip():
+				raise ValueError("kafka.dead_letter_topic must resolve to a non-empty topic name")
+			if dlq == topic_name:
+				raise ValueError("The dead-letter topic must differ from the source topic")
+			_producer_config(self.config['kafka']['connection'])
+			consumer_cfg = self.config['kafka']['connection'] | self.config['kafka']['consumer']
+			for setting in ('enable.auto.commit', 'enable.auto.offset.store'):
+				if setting in consumer_cfg and consumer_cfg[setting] is not False:
+					raise ValueError(f"{setting} must be false")
+				consumer_cfg[setting] = False
+			self.consumer = Consumer(consumer_cfg)
 			self.consumer.subscribe([topic_name])
 		except (AttributeError, KeyError, TypeError, ValueError) as e:
 			message = f"Kafka consumer error: {e}"
 			self.__log_error(message)
 			raise RuntimeError(message) from e
+		return dlq
 
+	def __listen(self, topic: str) -> None:
+		"""Run the consumer loop with the configured logger."""
+		dlq = self.__create_consumer(topic)
 		while True:
 			if self.close_consumer:
 				return
@@ -102,39 +187,85 @@ class RupertProsumer():
 				self.__consecutive_error_check(error_message)
 				continue
 			if msg is None:
-				self.consecutive_errors['count'] = 0
 				continue
 			if msg.error():
-				kafka_error = msg.error()
-
-				error_message = (
-					f"Kafka message error: (attempt {self.consecutive_errors['count']}) {kafka_error}"
-				)
-				self.__consecutive_error_check(error_message)
-
-				is_fatal_error = False
-				try:
-					is_fatal_error = bool(kafka_error.fatal())
-				except (AttributeError, TypeError, RuntimeError):
-					is_fatal_error = False
-
-				if is_fatal_error:
-					fatal_message = f"Fatal Kafka message error encountered: {kafka_error}"
-					self.__log_error(fatal_message)
-					raise RuntimeError(fatal_message)
-
-				self.__consecutive_error_check(error_message)
-
-				time.sleep(min(self.consecutive_errors['count'], 5))
+				self.__handle_message_error(msg.error())
 				continue
 
-			self.consecutive_errors['count'] = 0
+			processing_error = None
 			try:
 				self.process_event(msg)
-			except (UnicodeDecodeError, TypeError) as e:
-				error_message = f"Error processing event: (attempt {self.consecutive_errors['count']}) {e}"
+			except Exception as e:  # pylint: disable=broad-exception-caught
+				error_type = type(e).__name__
+				detail = (str(e) if self.config['logging'].get('allow_sensitive_processing_errors')
+						  is True else None)
+				processing_error = (error_type, detail)
+			if processing_error is not None:
+				error_type, detail = processing_error
+				error_message = (
+					f"Error processing event: type={error_type} "
+					f"topic={msg.topic()} partition={msg.partition()} offset={msg.offset()}"
+				)
+				if detail is not None:
+					if not self.sensitive_error_warning_logged:
+						self.logger.warning("Sensitive processing error logging is enabled.")
+						self.sensitive_error_warning_logged = True
+					error_message += f" detail={detail}"
+				self.__retry_operation(lambda: self.__dead_letter(msg, dlq, error_type),
+									   "Dead-letter delivery")
+				self.__retry_operation(lambda: self.__commit_message(msg), "Offset commit")
 				self.__consecutive_error_check(error_message)
-				self.__log_error(error_message)
+			else:
+				self.__retry_operation(lambda: self.__commit_message(msg), "Offset commit")
+				self.consecutive_errors['count'] = 0
+
+	def __handle_message_error(self, kafka_error) -> None:
+		"""Count a failed message once and stop immediately for fatal errors."""
+		error_message = f"Kafka message error: (attempt {self.consecutive_errors['count']}) {kafka_error}"
+		self.__consecutive_error_check(error_message)
+		try:
+			is_fatal_error = bool(kafka_error.fatal())
+		except (AttributeError, TypeError, RuntimeError):
+			is_fatal_error = False
+		if is_fatal_error:
+			fatal_message = f"Fatal Kafka message error encountered: {kafka_error}"
+			self.__log_error(fatal_message)
+			raise RuntimeError(fatal_message)
+		time.sleep(min(self.consecutive_errors['count'], 5))
+
+	def __retry_operation(self, operation, description: str) -> None:
+		"""Retry a failed operation without polling past its source event."""
+		while True:
+			try:
+				operation()
+				return
+			except (KafkaException, RuntimeError, BufferError) as error:
+				self.__consecutive_error_check(f"{description} failed: {error}")
+				time.sleep(min(self.consecutive_errors['count'], 5))
+
+	def __commit_message(self, message) -> None:
+		"""Commit only the successfully handled message and check partition results."""
+		results = self.consumer.commit(message=message, asynchronous=False)
+		_check_committed_offsets(results)
+
+	def __dead_letter(self, message, topic: str, error_type: str) -> None:
+		"""Deliver the original record before allowing its source offset to advance."""
+		producer = Producer(_producer_config(self.config['kafka']['connection']))
+		delivery = []
+		headers = list(message.headers() or [])
+		headers.extend([
+			('rupert.source.topic', message.topic().encode('utf-8')),
+			('rupert.source.partition', str(message.partition()).encode('ascii')),
+			('rupert.source.offset', str(message.offset()).encode('ascii')),
+			('rupert.error.type', error_type.encode('utf-8')),
+		])
+		producer.produce(topic, value=message.value(), key=message.key(), headers=headers,
+						 on_delivery=lambda error, _: delivery.append(error))
+		remaining = producer.flush(10.0)
+		if remaining or not delivery:
+			raise RuntimeError("Dead-letter delivery was not confirmed")
+		if delivery[0] is not None:
+			raise RuntimeError(f"Dead-letter delivery failed: {delivery[0]}")
 
 	@beartype
 	def process_event(self, consumer_message) -> None:
@@ -149,36 +280,18 @@ class RupertProsumer():
 			Requires:
 				consumer_message
 		"""
-		try:
-			topic_name = consumer_message.topic()
-			message_bytes = consumer_message.value()
-			decoded_message = message_bytes.decode('utf-8')
-			self.logger.success("Successfully received an event.")
+		topic_name = consumer_message.topic()
+		message_bytes = consumer_message.value()
+		decoded_message = message_bytes.decode('utf-8')
+		self.logger.success("Successfully received an event.")
+		self.logger.trace(
+			f"RECEIVED MESSAGE metadata: topic={topic_name}, bytes={len(message_bytes)}"
+		)
+		if self.__allow_sensitive_trace_payloads():
 			self.logger.trace(
-				f"RECEIVED MESSAGE metadata: topic={topic_name}, bytes={len(message_bytes)}"
+				f"RECEIVED MESSAGE payload(redacted): "
+				f"{self.__redact_trace_payload(decoded_message, topic_name)}"
 			)
-			if self.__allow_sensitive_trace_payloads():
-				self.logger.trace(
-					f"RECEIVED MESSAGE payload(redacted): "
-					f"{self.__redact_trace_payload(decoded_message, topic_name)}"
-				)
-		except UnicodeDecodeError as e:
-			message = f"Message decoding error: {e}"
-			self.__log_error(message)
-			try:
-				payload_size = 0 if message_bytes is None else len(message_bytes)
-				self.logger.trace(f"Message decode metadata: bytes={payload_size}")
-				if self.__allow_sensitive_trace_payloads():
-					self.logger.trace(
-						f"Message bytes payload(redacted): "
-						f"{self.__redact_trace_payload(message_bytes, topic_name)}"
-					)
-			except (AttributeError, TypeError, ValueError, RuntimeError) as e2:
-				message = f"Exception error during testing: {e2}"
-				self.__log_error(message)
-		except (AttributeError, TypeError) as e:
-			message = f"Error processing message: {e}"
-			self.__log_error(message)
 		time.sleep(10)
 		self.stop()
 
@@ -203,41 +316,60 @@ class RupertProsumer():
 			BufferError - if the internal producer message queue is full
 			KafkaException - for other errors, see exception code
 			NotImplementedError - if timestamp is specified without underlying library support.
+			ConfirmedDeliveryError - if an error or cancellation follows confirmed delivery.
 	 """
+		_validate_topic_argument(topic)
 		if self.logger is None:
-			try:
-				logging_cfg = dict(self.config['logging'])
-				log_directory = logging_cfg.get('log_directory')
-				if log_directory:
-					logging_cfg['log_file'] = str(Path(log_directory).expanduser() / f"producer.{topic}.log")
-				else:
-					logging_cfg['log_file'] = f"producer.{topic}.log"
-				self.logger = RupertLogger(logging_cfg)
-			except (KeyError, TypeError, ValueError):
-				self.logger = None
-
+			logging_cfg = dict(self.config['logging'])
+			log_directory = logging_cfg.get('log_directory')
+			if log_directory:
+				logging_cfg['log_file'] = str(Path(log_directory).expanduser() / f"producer.{topic}.log")
+			else:
+				logging_cfg['log_file'] = f"producer.{topic}.log"
+			self.logger = RupertLogger(logging_cfg)
 		producer = None
+		delivered = False
+		failure = None
+		cleanup_errors = []
 		try:
 			topic_name = self.config['kafka']['topics'].get(topic, topic)
-			producer = AIOProducer(self.config['kafka']['connection'])
+			producer = AIOProducer(_producer_config(self.config['kafka']['connection']))
 			delivery_future = await producer.produce(topic_name, event_bytes)
 			await delivery_future
+			delivered = True
 			await producer.poll(2.0)
 			await producer.flush()
-			if self.logger is not None:
-				self.logger.success("Successfully sent an event.")
-		except BufferError as e:
-			self.__log_error(f"Producer buffer error: {e}")
-			raise
-		except (KeyError, TypeError, ValueError) as e:
-			self.__log_error(f"Producer configuration error: {e}")
-			raise
-		except (KafkaException, RuntimeError) as e:
-			self.__log_error(f"Kafka producer error: {e}")
-			raise
+			self.logger.success("Successfully sent an event.")
+		except (Exception, asyncio.CancelledError) as error:  # pylint: disable=broad-exception-caught
+			failure = error
 		finally:
 			if producer is not None:
-				await producer.close()
+				cleanup_errors = await self.__close_producer(producer)
+		errors = ([failure] if failure is not None else []) + cleanup_errors
+		if errors:
+			if delivered:
+				raise ConfirmedDeliveryError(errors) from errors[0]
+			if len(errors) > 1:
+				raise BaseExceptionGroup("Kafka send and producer cleanup failed", errors)
+			raise errors[0]
+
+	@staticmethod
+	async def __close_producer(producer) -> list[BaseException]:
+		"""Finish producer cleanup even if the caller is cancelled."""
+		errors = []
+		cleanup_task = asyncio.create_task(producer.close())
+		while not cleanup_task.done():
+			try:
+				await asyncio.shield(cleanup_task)
+			except asyncio.CancelledError as error:
+				errors.append(error)
+			except Exception:  # pylint: disable=broad-exception-caught
+				break
+		try:
+			cleanup_task.result()
+		except (Exception, asyncio.CancelledError) as error:  # pylint: disable=broad-exception-caught
+			errors.append(error)
+		return errors
 
 	@beartype
 	def serialize_to_json(self, event: dict) -> str:
@@ -267,7 +399,8 @@ class RupertProsumer():
 			if self.logger is not None:
 				self.logger.warning("Shutting down Rupert Prosumer...")
 		finally:
-			self.close_consumer = True
+			with self.__state_lock:
+				self.close_consumer = True
 
 	def close(self) -> None:
 		"""Close the owned logger after the service is no longer in use."""
@@ -280,7 +413,7 @@ class RupertProsumer():
 	def __allow_sensitive_trace_payloads(self) -> bool:
 		"""True when sensitive trace payload logging is explicitly enabled."""
 		logging_cfg = self.config.get('logging', {})
-		allow_sensitive = bool(logging_cfg.get('allow_sensitive_trace_payloads', False))
+		allow_sensitive = logging_cfg.get('allow_sensitive_trace_payloads') is True
 		if allow_sensitive and self.logger is not None and not self.sensitive_trace_warning_logged:
 			self.logger.warning(
 				"Sensitive trace payload logging is enabled. Use only for urgent debugging/testing."
@@ -327,7 +460,9 @@ class RupertProsumer():
 		"""
 		with open(self.config_file, 'r', encoding='utf-8') as config:
 			config_json = config.read()
-		self.config = json.loads(config_json)
+		candidate = json.loads(config_json)
+		self.__validate_config(candidate)
+		self.config = candidate
 
 	@beartype
 	def __log_error(self, message: str) -> None:
@@ -397,7 +532,7 @@ class RupertProsumer():
 			return f"<non-json payload; length={len(payload_text)}>"
 
 	@beartype
-	def __validate_config(self) -> None:
+	def __validate_config(self, config: dict) -> None:
 		"""
 			Description: Validates the loaded config
 			Responsible for:
@@ -405,15 +540,23 @@ class RupertProsumer():
 		"""
 		required_keys = ['kafka', 'logging']
 		for key in required_keys:
-			if key not in self.config:
+			if key not in config:
 				raise ValueError(f"Missing required config key: '{key}'")
 
-		logging_cfg = self.config.get('logging', {})
+		self.__validate_logging_config(config)
+		self.__validate_kafka_config(config)
+
+	def __validate_logging_config(self, config: dict) -> None:
+		"""Validate payload logging opt-in before publishing a configuration."""
+		logging_cfg = config.get('logging', {})
 		if not isinstance(logging_cfg, dict):
 			raise TypeError("'logging' must be a dictionary")
 		allow_sensitive = logging_cfg.get('allow_sensitive_trace_payloads')
 		if allow_sensitive is not None and not isinstance(allow_sensitive, bool):
 			raise TypeError("'logging.allow_sensitive_trace_payloads' must be a boolean")
+		allow_errors = logging_cfg.get('allow_sensitive_processing_errors')
+		if allow_errors is not None and not isinstance(allow_errors, bool):
+			raise TypeError("'logging.allow_sensitive_processing_errors' must be a boolean")
 		trace_payload_fields = logging_cfg.get('trace_payload_allowed_fields')
 		if trace_payload_fields is not None:
 			if not isinstance(trace_payload_fields, dict):
@@ -428,7 +571,9 @@ class RupertProsumer():
 						"'logging.trace_payload_allowed_fields' values must be lists of strings"
 					)
 
-		kafka_cfg = self.config.get('kafka', {})
+	def __validate_kafka_config(self, config: dict) -> None:
+		"""Validate the Kafka configuration and optional dead-letter destination."""
+		kafka_cfg = config.get('kafka', {})
 		required_kafka_keys = ['connection', 'consumer', 'topics']
 		for key in required_kafka_keys:
 			if key not in kafka_cfg:
@@ -440,6 +585,9 @@ class RupertProsumer():
 			raise TypeError("'kafka.consumer' must be a dictionary")
 		if not isinstance(kafka_cfg['topics'], dict):
 			raise TypeError("'kafka.topics' must be a dictionary")
+		dlq = kafka_cfg.get('dead_letter_topic')
+		if dlq is not None and (not isinstance(dlq, str) or not dlq.strip()):
+			raise ValueError("'kafka.dead_letter_topic' must be a non-empty string")
 
 class AdminInitializationError(RuntimeError):
 	"""Preserve an admin setup error and a failure to report it."""

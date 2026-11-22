@@ -8,11 +8,13 @@ messages are returned for a configurable number of consecutive polls.
 
 import argparse
 import sys
+import time
 from typing import Optional
 
 from beartype import beartype
 from confluent_kafka import Consumer, KafkaException
 from rupert_prosumer import RupertProsumer
+from rupert_prosumer.rupert_prosumer import _check_committed_offsets  # pylint: disable=no-name-in-module
 
 
 class RupertTopicDrainer(RupertProsumer):
@@ -26,21 +28,20 @@ class RupertTopicDrainer(RupertProsumer):
 			if group_id:
 				self.consumer_cfg['group.id'] = group_id
 			self.consumer_cfg['enable.auto.commit'] = False
+			self.consumer_cfg['enable.auto.offset.store'] = True
 			self.consumer_cfg.setdefault('auto.offset.reset', 'earliest')
 		except (AttributeError, KeyError, TypeError, ValueError) as e:
-			print(f"Kafka config error: {e}")
-			self.logger.error(f"Kafka config error: {e}")
-			sys.exit(1)
+			raise RuntimeError(f"Kafka config error: {e}") from e
 
 	@beartype
 	def _resolve_topic_name(self, topic: str) -> str:
 		try:
 			return self.config['kafka']['topics'].get(topic, topic)
 		except (AttributeError, KeyError, TypeError) as e:
-			print(f"Topic config error: {e}")
-			self.logger.error(f"Topic config error: {e}")
-			sys.exit(1)
+			raise RuntimeError(f"Topic config error: {e}") from e
 
+	# pylint: disable=too-many-arguments,too-many-positional-arguments,too-many-locals
+	# pylint: disable=too-many-branches,too-many-statements
 	@beartype
 	def drain_topic(
 		self,
@@ -48,51 +49,109 @@ class RupertTopicDrainer(RupertProsumer):
 		poll_timeout: float = 1.0,
 		idle_polls: int = 3,
 		commit_every: int = 100,
+		assignment_timeout: float = 30.0,
+		max_errors: int = 5,
 	) -> int:
+		"""Drain the topic and return the number of consumed records."""
+		if (poll_timeout <= 0 or assignment_timeout <= 0 or idle_polls < 1
+				or commit_every < 1 or max_errors < 1):
+			raise ValueError("Poll and assignment timeouts and all counts must be positive")
 		topic_name = self._resolve_topic_name(topic)
 		drained_count = 0
 		empty_polls = 0
+		errors = 0
+		assignment_deadline = time.monotonic() + assignment_timeout
+		assigned = False
+		revoked = False
 		consumer = None
 
 		try:
 			consumer = Consumer(self.consumer_cfg)
-			consumer.subscribe([topic_name])
+			expected = self._topic_partitions(consumer, topic_name, assignment_timeout)
 
-			self.logger.info(
+			def on_assignment_change(_consumer, _partitions):
+				nonlocal revoked
+				if assigned:
+					revoked = True
+
+			consumer.subscribe([topic_name],
+							   on_revoke=on_assignment_change,
+							   on_lost=on_assignment_change)
+
+			print(
 				f"Draining topic '{topic_name}' for consumer group '{self.consumer_cfg.get('group.id')}'."
 			)
 
 			while empty_polls < idle_polls:
-				msg = consumer.poll(poll_timeout)
-
-				if msg is None:
-					empty_polls += 1
+				was_assigned = assigned
+				if not assigned and time.monotonic() >= assignment_deadline:
+					raise RuntimeError("Timed out waiting for Kafka partition assignment")
+				timeout = poll_timeout if assigned else min(
+					poll_timeout, max(0.0, assignment_deadline - time.monotonic())
+				)
+				msg = consumer.poll(timeout)
+				current = {(part.topic, part.partition) for part in consumer.assignment()}
+				if revoked or (assigned and current != expected):
+					raise RuntimeError("Kafka partition ownership changed during draining")
+				if current and current != expected:
+					raise RuntimeError("Drainer must own every partition of the topic")
+				assigned = bool(current)
+				if msg is not None and msg.error():
+					error = msg.error()
+					errors += 1
+					if error.fatal() or errors >= max_errors:
+						raise RuntimeError(f"Kafka message error while draining: {error}")
+					print(f"Kafka message error while draining: {error}", file=sys.stderr)
 					continue
-
-				if msg.error():
-					self.logger.warning(f"Kafka message error while draining: {msg.error()}")
+				if not assigned:
+					if msg is not None:
+						raise RuntimeError("Received a record without a partition assignment")
+					continue
+				errors = 0
+				if msg is None:
+					if was_assigned:
+						empty_polls += 1
 					continue
 
 				empty_polls = 0
 				drained_count += 1
 
 				if drained_count % commit_every == 0:
-					consumer.commit(asynchronous=False)
+					self._commit(consumer)
 
+			if self._topic_partitions(consumer, topic_name, assignment_timeout) != expected:
+				raise RuntimeError("Kafka topic partitions changed during draining")
 			if drained_count > 0:
-				consumer.commit(asynchronous=False)
+				self._commit(consumer)
 
 			return drained_count
 		except (KafkaException, RuntimeError, TypeError, ValueError) as e:
-			print(f"Kafka drain error: {e}")
-			self.logger.error(f"Kafka drain error: {e}")
-			sys.exit(1)
+			raise RuntimeError(f"Kafka drain error: {e}") from e
 		finally:
 			if consumer is not None:
-				try:
-					consumer.close()
-				except (KafkaException, RuntimeError, TypeError, ValueError):
-					pass
+				consumer.close()
+
+	@staticmethod
+	def _topic_partitions(consumer, topic: str, timeout: float) -> set[tuple[str, int]]:
+		"""Read the topic partition set without requesting automatic topic creation."""
+		metadata = consumer.list_topics(timeout=timeout)
+		topic_metadata = metadata.topics.get(topic)
+		if topic_metadata is None:
+			raise RuntimeError(f"Kafka topic does not exist: {topic}")
+		if topic_metadata.error is not None:
+			raise RuntimeError(f"Kafka topic metadata error: {topic_metadata.error}")
+		partitions = {(topic, partition) for partition in topic_metadata.partitions}
+		if not partitions:
+			raise RuntimeError(f"Kafka topic has no partitions: {topic}")
+		return partitions
+
+	@staticmethod
+	def _commit(consumer) -> None:
+		"""Ensure all returned partition commits succeeded."""
+		_check_committed_offsets(consumer.commit(asynchronous=False))
+
+	# pylint: enable=too-many-arguments,too-many-positional-arguments,too-many-locals
+	# pylint: enable=too-many-branches,too-many-statements
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -132,10 +191,23 @@ def _build_parser() -> argparse.ArgumentParser:
 		default=100,
 		help='Commit offsets after this many drained messages. Default: 100',
 	)
+	parser.add_argument(
+		'--assignment-timeout',
+		type=float,
+		default=30.0,
+		help='Maximum seconds to wait for partition assignment. Default: 30',
+	)
+	parser.add_argument(
+		'--max-errors',
+		type=int,
+		default=5,
+		help='Maximum consecutive Kafka message errors. Default: 5',
+	)
 	return parser
 
 
 def main() -> int:
+	"""Run the drain command and report its result."""
 	parser = _build_parser()
 	args = parser.parse_args()
 
@@ -145,18 +217,27 @@ def main() -> int:
 		parser.error('--idle-polls must be at least 1')
 	if args.commit_every < 1:
 		parser.error('--commit-every must be at least 1')
+	if args.assignment_timeout <= 0:
+		parser.error('--assignment-timeout must be greater than 0')
+	if args.max_errors < 1:
+		parser.error('--max-errors must be at least 1')
 
-	drainer = RupertTopicDrainer(args.config_file, args.group_id)
-	drained_count = drainer.drain_topic(
-		topic=args.topic,
-		poll_timeout=args.poll_timeout,
-		idle_polls=args.idle_polls,
-		commit_every=args.commit_every,
-	)
+	try:
+		drainer = RupertTopicDrainer(args.config_file, args.group_id)
+		drained_count = drainer.drain_topic(
+			topic=args.topic,
+			poll_timeout=args.poll_timeout,
+			idle_polls=args.idle_polls,
+			commit_every=args.commit_every,
+			assignment_timeout=args.assignment_timeout,
+			max_errors=args.max_errors,
+		)
+	except (OSError, KafkaException, RuntimeError, TypeError, ValueError) as error:
+		print(f"Kafka drain error: {error}", file=sys.stderr)
+		return 1
 
 	summary = f"Drained {drained_count} unread message(s) from topic '{args.topic}'."
 	print(summary)
-	drainer.logger.success(summary)
 	return 0
 
 

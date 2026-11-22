@@ -1761,11 +1761,15 @@ def step_given_prosumer_with_logger(context):
 	context.prosumer = RupertProsumer.__new__(RupertProsumer)
 	context.prosumer.config = {
 		'logging': dict(context.logger_config, log_directory=context.log_dir),
-		'kafka': {'connection': {}, 'consumer': {}, 'topics': {}},
+		'kafka': {'connection': {}, 'consumer': {}, 'topics': {}, 'dead_letter_topic': 'dlq'},
 	}
 	context.prosumer.logger = context.rupert_logger
 	context.prosumer.consumer = None
 	context.prosumer.close_consumer = True
+	context.prosumer._RupertProsumer__listen_lock = threading.Lock()
+	context.prosumer._RupertProsumer__state_lock = threading.Lock()
+	context.prosumer._RupertProsumer__has_listened = False
+	context.prosumer.consecutive_errors = {'count': 0, 'max': 5}
 	context.add_cleanup(context.prosumer.close)
 
 

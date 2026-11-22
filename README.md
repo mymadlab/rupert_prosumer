@@ -78,9 +78,11 @@ Create a JSON config file:
       "group.id": "rupert-consumer-group",
       "auto.offset.reset": "earliest"
     },
+    "dead_letter_topic": "dead_letter",
     "topics": {
       "topic_one": "rupert.topic.one",
-      "topic_two": "rupert.topic.two"
+      "topic_two": "rupert.topic.two",
+      "dead_letter": "dead.letter.queue"
     }
   },
   "logging": {
@@ -120,7 +122,9 @@ finally:
 
 ### 2) Consumer Example
 
-`listen(...)` expects `self.consumer_cfg` to be set before use.
+`listen(...)` builds its own consumer configuration from `kafka.connection` and
+`kafka.consumer`. Configure `kafka.dead_letter_topic` as a topic name or a key
+in `kafka.topics`, and ensure that topic exists before listening.
 
 ```python
 import json
@@ -128,14 +132,13 @@ from rupert_prosumer import RupertProsumer
 
 
 class ConsumerService(RupertProsumer):
-    def __init__(self, config_file: str):
-        super().__init__(config_file)
-        self.consumer_cfg = self.config["kafka"]["connection"] | self.config["kafka"]["consumer"]
-
     def process_event(self, consumer_message) -> None:
         raw = consumer_message.value().decode("utf-8")
         event = json.loads(raw)
-        self.logger.info(f"Received event: {event}")
+        self.logger.info(
+            f"Received event: topic={consumer_message.topic()} "
+            f"partition={consumer_message.partition()} offset={consumer_message.offset()}"
+        )
 
 
 svc = ConsumerService("./settings.json")
@@ -184,13 +187,69 @@ python drain_kafka_topic.py \
 
 Important:
 
-- Draining clears unread messages for the selected consumer group by advancing committed offsets.
+- Stop other consumers in the group before draining. The drainer requires an
+  exclusive assignment of every topic partition and fails if ownership changes.
+  Successfully committed offsets are not rolled back if a later error occurs.
 - It does not delete messages from the Kafka topic itself.
+- The drainer waits up to `--assignment-timeout` seconds (default 30) for
+  partition assignment before counting idle polls. A partial assignment or
+  rebalance after assignment fails the operation. Fatal errors stop immediately;
+  other Kafka message errors stop at `--max-errors` consecutive errors (default 5).
+  Idle polls are a heuristic, not a snapshot of concurrent writes: quiesce
+  producers as well if a completely empty backlog is required.
 
 ## Operational Notes
 
 - `send(...)` expects bytes payloads. Use `serialize_to_json(...)` + `.encode("utf-8")` for JSON events.
+- Arguments to `send()` and `listen()` must be nonempty ASCII topic names or
+  keys containing only letters, digits, `.`, `_` or `-`, at most 249 characters;
+  `.` and `..` are not accepted. This also keeps log paths under the configured directory.
+- Once Kafka confirms `send(...)`, later producer or success-log failures raise
+  `ConfirmedDeliveryError`, with `delivery_confirmed == True` and an `errors`
+  tuple. Do not retry the event as an undelivered send in that case. Before
+  confirmation, a delivery error can still be ambiguous; use idempotent event
+  handling when duplicates matter.
+- After delivery has been observed, task cancellation during polling, flushing,
+  or cleanup is also reported as `ConfirmedDeliveryError`, with the cancellation
+  in `errors`. Producer cleanup is shielded and awaited even after cancellation;
+  it can therefore delay cancellation until cleanup finishes. Cancellation before
+  delivery is observed remains an unconfirmed, potentially ambiguous outcome.
+- Producers and dead-letter delivery require `acks=all` (or `-1`); this is set
+  automatically when omitted and conflicting top-level or `default.topic.config`
+  settings are rejected. `acks=all` alone does not provide replication: configure
+  topic replication and broker `min.insync.replicas` for the durability needed.
+  The built-in topic initializer creates topics with replication factor one.
 - `serialize_to_json(...)` is intended for JSON-serializable dict payloads.
-- `listen(...)` loops until `stop()` is called.
+- `listen(...)` loops until `stop()` is called. It disables automatic commits
+  and offset storage; explicitly configured values for either
+  `enable.auto.commit` or `enable.auto.offset.store` must be Boolean `false`.
+  It commits each message synchronously after `process_event()` returns.
+  Handlers must raise on failures: a normal return means successful processing,
+  even if a handler swallowed an error or delegated work to another process.
+  Sequential calls can restart the same instance; overlapping `listen()` calls
+  on one instance are rejected.
+- On a handler exception, the original value and key are sent to the configured
+  dead-letter topic before the source offset is committed. Original headers
+  are retained, with `rupert.source.topic`, `rupert.source.partition`,
+  `rupert.source.offset` and `rupert.error.type` added; exception text is not
+  included. The dead-letter topic must differ from the source. DLQ delivery and
+  offset commit are retried up to the consecutive-error limit, without polling
+  another record; exhaustion stops the consumer. Poll, message and processing
+  failures also count toward that limit, and successful processing resets it.
+- Processing exception logs include only exception type and source metadata by
+  default. Setting Boolean `logging.allow_sensitive_processing_errors` to
+  `true` additionally logs exception text, which may contain secrets or payloads.
+  Use this only temporarily with appropriately protected log sinks and files.
+- The source and DLQ writes are not transactional. A crash, rebalance, timeout,
+  or uncertain commit can redeliver a source event or duplicate a DLQ record.
+  This is at-least-once handling, not exactly-once processing: handlers and DLQ
+  consumers should be idempotent, and DLQ consumers should protect payloads and
+  headers as they would the original data. Existing consumer configurations must
+  add `kafka.dead_letter_topic` before upgrading.
+- `init_topics.py` no longer prints the loaded configuration or supports
+  `--compact`; this avoids exposing credentials.
+- Broker integration scenarios run only when `kafka_boostrap_servers` is set;
+  they include production API coverage of DLQ delivery and source offsets.
+  Other Kafka scenarios exercise production APIs with mocked Kafka clients.
 - `logging.allow_sensitive_trace_payloads` is `false` by default. Set it to `true` only for urgent, short-lived debugging/testing windows.
 - Raw payload trace output is safelisted: configure `logging.trace_payload_allowed_fields` by topic key (or `*`) to control which fields may be logged.

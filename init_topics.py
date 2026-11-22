@@ -2,28 +2,23 @@
 """Simple CLI runner for RupertConfig."""
 
 import argparse
-import json
 import os
 import sys
 from confluent_kafka import KafkaException
 from confluent_kafka.admin import AdminClient, NewTopic
 
-from rupert_config import RupertConfig
+from rupert_prosumer.rupert_config import RupertConfig  # pylint: disable=no-name-in-module
 
 
 def build_parser() -> argparse.ArgumentParser:
+	"""Build the command-line parser."""
 	parser = argparse.ArgumentParser(
-		description="Initialize Kafka topics and print Rupert JSON configuration.",
+		description="Initialize Kafka topics from Rupert JSON configuration.",
 	)
 	parser.add_argument(
 		"--config-file",
 		default=os.environ.get("RUPERT_CONFIG_PATH"),
 		help="Path to the Rupert config JSON file. Defaults to RUPERT_CONFIG_PATH.",
-	)
-	parser.add_argument(
-		"--compact",
-		action="store_true",
-		help="Print compact JSON instead of pretty formatted JSON.",
 	)
 	parser.add_argument(
 		"--skip-topic-initialize",
@@ -34,6 +29,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def initialize_topics(config: dict) -> None:
+	"""Create configured topics which do not yet exist."""
 	kafka_cfg = config.get("kafka", {})
 	connection_cfg = kafka_cfg.get("connection")
 	topics_cfg = kafka_cfg.get("topics")
@@ -65,6 +61,7 @@ def initialize_topics(config: dict) -> None:
 
 
 def main() -> int:
+	"""Load the configuration and initialize topics without printing credentials."""
 	parser = build_parser()
 	args = parser.parse_args()
 
@@ -79,11 +76,6 @@ def main() -> int:
 		except (KafkaException, TypeError, ValueError) as e:
 			print(f"Failed to initialize topics: {e}")
 			return 1
-
-	if args.compact:
-		print(json.dumps(config, separators=(",", ":")))
-	else:
-		print(json.dumps(config, indent=2, sort_keys=True))
 
 	return 0
 

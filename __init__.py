@@ -9,11 +9,11 @@ from ._exports import RupertConfig, RupertLogger, __getattr__  # pylint: disable
 
 if TYPE_CHECKING:
 	from .rupert_prosumer import (  # pylint: disable=import-error
-		AdminInitializationCleanupError, AdminInitializationError, RupertProsumer,
+		AdminInitializationCleanupError, AdminInitializationError, ConfirmedDeliveryError, RupertProsumer,
 		RupertProsumerAdminClient
 	)
 
 __all__ = [
 	'RupertProsumer', 'RupertProsumerAdminClient', 'AdminInitializationCleanupError',
-	'AdminInitializationError', 'RupertConfig', 'RupertLogger',
+	'AdminInitializationError', 'ConfirmedDeliveryError', 'RupertConfig', 'RupertLogger',
 ]

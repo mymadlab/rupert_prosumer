@@ -7,7 +7,7 @@ from .rupert_logger import RupertLogger
 
 _CLIENT_EXPORTS = {
 	'RupertProsumer', 'RupertProsumerAdminClient', 'AdminInitializationCleanupError',
-	'AdminInitializationError',
+	'AdminInitializationError', 'ConfirmedDeliveryError',
 }
 
 
