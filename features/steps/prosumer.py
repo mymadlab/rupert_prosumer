@@ -201,6 +201,10 @@ def _cleanup(context):
 				_delete_topics_with_timeout(context.client, timeout_seconds=8.0)
 		except (SystemExit, TimeoutError, RuntimeError, TypeError, ValueError):
 			pass
+	for name in ('client', 'admin_client'):
+		client = getattr(context, name, None)
+		if isinstance(client, (RupertProsumer, RupertProsumerAdminClient)):
+			client.close()
 	if hasattr(context, 'settings_file_path'):
 		Path(context.settings_file_path).unlink(missing_ok=True)
 	if hasattr(context, 'prosumer_settings_file_path'):

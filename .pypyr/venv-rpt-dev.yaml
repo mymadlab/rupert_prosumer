@@ -6,6 +6,6 @@ steps:
     in:
       venv:
         path: "{argString}"
-        pip: beartype~=0.22.0 confluent_kafka~=2.14.0 behave~=1.3.0 pylint~=4.0.0 loguru~=0.7.0
+        pip: beartype~=0.22.0 confluent_kafka~=2.14.0 behave~=1.3.0 pylint~=4.0.0 loguru==0.7.3
         clear: true
         prompt: rpt-dev
