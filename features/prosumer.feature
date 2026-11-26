@@ -78,6 +78,9 @@ Feature: Kafka Admin Client, Producer, and Consumer Functionality
 	Scenario: A listener can restart but cannot run concurrently
 		Then sequential listener runs work and overlapping runs are rejected
 
+	Scenario: Consumer subscription logs the Kafka server and topic
+		Then the consumer subscription success log includes the server and topic
+
 	Scenario: Drainer waits for assignment and bounds Kafka failures
 		Then the drainer handles assignment delays timeouts and Kafka errors
 

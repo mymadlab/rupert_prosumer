@@ -168,6 +168,10 @@ class RupertProsumer():  # pylint: disable=too-many-instance-attributes
 				consumer_cfg[setting] = False
 			self.consumer = Consumer(consumer_cfg)
 			self.consumer.subscribe([topic_name])
+			bootstrap_servers = self.config['kafka']['connection'].get('bootstrap.servers')
+			self.logger.success(
+				f"Kafka consumer subscribed: bootstrap.servers={bootstrap_servers}, topic={topic_name}"
+			)
 		except (AttributeError, KeyError, TypeError, ValueError) as e:
 			message = f"Kafka consumer error: {e}"
 			self.__log_error(message)

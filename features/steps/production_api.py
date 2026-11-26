@@ -554,6 +554,20 @@ def reject_unsafe_topics(context):
 			consumer.return_value.subscribe.assert_called_once_with(['valid.topic_key-1'])
 
 
+@then("the consumer subscription success log includes the server and topic")
+def consumer_subscription_log(context):
+	client, _ = _prosumer(context)
+	client.logger = MagicMock()
+	consumer = MagicMock()
+	with patch(f'{MODULE}.Consumer', return_value=consumer):
+		dlq = client._RupertProsumer__create_consumer('source')
+	assert dlq == 'dead.letter.queue'
+	consumer.subscribe.assert_called_once_with(['source-topic'])
+	client.logger.success.assert_called_once_with(
+		'Kafka consumer subscribed: bootstrap.servers=localhost:9092, topic=source-topic'
+	)
+
+
 @then("sequential listener runs work and overlapping runs are rejected")
 def listener_restart(context):
 	client, _ = _prosumer(context)
