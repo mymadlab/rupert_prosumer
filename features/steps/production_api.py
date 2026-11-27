@@ -246,6 +246,32 @@ def consumer_processing_failures(context):
 	assert consumer.poll.call_count == 2
 
 
+@then("the producer success log includes the server and topic")
+def producer_success_log(context):
+	client, _ = _prosumer(context)
+	logger = MagicMock()
+	producer = MagicMock()
+	producer.produce = AsyncMock()
+	producer.poll = AsyncMock()
+	producer.flush = AsyncMock()
+	producer.close = AsyncMock()
+
+	async def run():
+		future = asyncio.get_running_loop().create_future()
+		future.set_result(None)
+		producer.produce.return_value = future
+		with patch(f'{MODULE}.AIOProducer', return_value=producer), \
+			 patch(f'{MODULE}.RupertLogger', return_value=logger):
+			await client.send('source', b'payload')
+
+	asyncio.run(run())
+	producer.produce.assert_awaited_once_with('source-topic', b'payload')
+	logger.success.assert_called_once_with(
+		'Successfully sent event: bootstrap.servers=localhost:9092, topic=source-topic'
+	)
+	client.close()
+
+
 @then("the production producer distinguishes confirmed delivery from failure")
 def producer_confirmed(context):
 	client, _ = _prosumer(context)

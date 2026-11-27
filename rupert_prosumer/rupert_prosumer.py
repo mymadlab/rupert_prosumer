@@ -348,7 +348,10 @@ class RupertProsumer():  # pylint: disable=too-many-instance-attributes
 			delivered = True
 			await producer.poll(2.0)
 			await producer.flush()
-			self.logger.success("Successfully sent an event.")
+			bootstrap_servers = self.config['kafka']['connection'].get('bootstrap.servers')
+			self.logger.success(
+				f"Successfully sent event: bootstrap.servers={bootstrap_servers}, topic={topic_name}"
+			)
 		except (Exception, asyncio.CancelledError) as error:  # pylint: disable=broad-exception-caught
 			failure = error
 		finally:

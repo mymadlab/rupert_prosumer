@@ -48,6 +48,9 @@ Feature: Kafka Admin Client, Producer, and Consumer Functionality
 	Scenario: Producer reports errors after confirmed delivery distinctly
 		Then the production producer distinguishes confirmed delivery from failure
 
+	Scenario: Producer success log includes Kafka server and topic
+		Then the producer success log includes the server and topic
+
 	Scenario: Reload rejects invalid sensitive logging configuration atomically
 		Then invalid reload leaves the production prosumer configuration unchanged
 
