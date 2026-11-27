@@ -137,6 +137,7 @@ class RupertProsumer():  # pylint: disable=too-many-instance-attributes
 			self.logger = RupertLogger(logging_cfg)
 		else:
 			self.logger.reinit(logging_cfg)
+		self._configure_listener_logger(topic)
 		self.consumer = None
 		try:
 			self.__listen(topic)
@@ -147,6 +148,10 @@ class RupertProsumer():  # pylint: disable=too-many-instance-attributes
 					self.consumer = None
 			finally:
 				self.close()
+
+	def _configure_listener_logger(self, topic: str) -> None:
+		"""Hook for subclasses to use the listener's newly configured logger."""
+		del topic
 
 	def __create_consumer(self, topic: str) -> str:
 		"""Validate delivery settings and subscribe before consuming."""
