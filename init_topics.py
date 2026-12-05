@@ -7,7 +7,7 @@ import sys
 from confluent_kafka import KafkaException
 from confluent_kafka.admin import AdminClient, NewTopic
 
-from rupert_prosumer.rupert_config import RupertConfig  # pylint: disable=no-name-in-module
+from rupert_config import RupertConfig
 
 
 def build_parser() -> argparse.ArgumentParser:

@@ -6,7 +6,7 @@ It includes:
 
 - A base prosumer class for sending and consuming events.
 - A Kafka admin client wrapper for create/list/delete topic operations.
-- A logger wrapper around Loguru.
+- Standalone configuration and logger dependencies.
 - A utility script to drain unread messages for a consumer group.
 
 ## Module Overview
@@ -26,7 +26,7 @@ It includes:
   - If initialization and logger cleanup both fail, construction raises `AdminInitializationCleanupError`. Its `initialization_error` and `cleanup_error` preserve both failures, and its `logger` can be retained to retry `close()` after the cleanup problem is resolved.
   - If reporting an initialization failure also fails, `AdminInitializationError` preserves the Kafka error as its cause and exposes the reporting failure as `logging_error`. If cleanup fails too, it is available as `AdminInitializationCleanupError.initialization_error`.
 
-- `RupertLogger` in `rupert_prosumer/rupert_logger.py`
+- `RupertLogger` in the [rupert_logger repository](https://github.com/mymadlab/rupert_logger)
   - Loguru-backed logger setup and level helpers (`trace`, `debug`, `info`, `success`, etc.).
   - Call `close()` when you no longer need the logger's file sink. It removes only that sink; repeated successful calls are safe. Logging after closing raises `RuntimeError`; `reinit(config)` can reopen the logger.
   - `reinit(config)` replaces the file sink. If validation rejects the new configuration, the previous settings and sink stay active, without creating the candidate file or directories. If registering a replacement fails after the old sink was stopped, the logger remains closed and retains its previous configuration.
@@ -40,7 +40,7 @@ It includes:
   - Application-installed Loguru sink callbacks, filters and formatters must not construct a `RupertLogger` or call its logging, lifecycle or `config` methods, even on another instance. These operations can deadlock with Loguru's handler locks. Synchronous callbacks invoked by a Rupert logging call are rejected with `RuntimeError` before acquiring a Rupert lock; Loguru may catch that exception according to the handler's `catch` setting. This guard cannot detect callbacks invoked by direct Loguru calls or queued handlers, which must also obey the restriction.
   - Relative paths, including Loguru `{time}` templates, are anchored to the working directory at configuration time; later working-directory changes do not redirect writes or retention.
   - Within one process, each static log file has one `RupertLogger` owner. Resolved path aliases, existing hard links, and paths matching another owner's Loguru retention patterns are rejected. Ownership comparisons conservatively ignore case and Unicode normalization, even on case-sensitive filesystems. Close the owner to release the path. A path containing a Loguru formatting field (such as `{time}`) requires exclusive ownership against all other `RupertLogger` instances in that process.
-  - The canonical module is `rupert_prosumer.rupert_logger`. The legacy `rupert_logger` shim, when the repository directory is on `sys.path`, resolves to the same module and ownership registry. The package works with either the repository or its parent first on `sys.path`, and with the existing deployment layout that copies this repository into `site-packages/rupert_prosumer`. Logger and config imports do not load Kafka clients; requesting a client requires `confluent-kafka`.
+  - Import `RupertLogger` from `rupert_logger` and `RupertConfig` from `rupert_config`; the prosumer no longer re-exports either class or provides their old module aliases.
   - Shutdown recovery depends on Loguru's private file-sink implementation. Only Loguru 0.7.3 is supported and checked at import time; update the compatibility adapter and rerun the shutdown regressions before changing this requirement.
   - Ownership does not coordinate separate processes, external Loguru sinks, or aliases created after a sink is registered. Configure those separately to avoid rotation and retention conflicts.
   - Construction and reconfiguration reject existing non-regular destinations and validate files without creating them; they check the nearest existing parent for new destinations. Actual sink opens, including delayed opens and rotation, use nonblocking opens and reject non-regular files. Later filesystem changes or permissions can still make an open fail; protect log directories from untrusted changes.
@@ -49,7 +49,7 @@ It includes:
   - Log records identify the application caller of the level method, including its file, function and line. Loguru activation uses the Rupert logger module as before, so disabling a different caller module does not suppress Rupert records. Loguru's global patcher and sink filters see the caller metadata.
   - The configured `level` filters Rupert records before they reach any Loguru sink. Loguru's existing stderr sink and other application-installed sinks remain active and may receive records at or above that level, subject to their own filters. Configure those sinks at application startup if a different console policy is required.
 
-- `RupertConfig` in `rupert_prosumer/rupert_config.py`
+- `RupertConfig` in the [rupert_config repository](https://github.com/mymadlab/rupert_config)
   - JSON config loading/reloading helper.
 
 - `drain_kafka_topic.py`
@@ -59,10 +59,28 @@ It includes:
 
 External Python packages:
 
+- `rupert-config` and `rupert-logger` (install both standalone repositories)
 - `beartype`
 - `confluent-kafka`
 - `loguru==0.7.3` (also pin this version in deployment environments; other versions are rejected)
 - `behave` (for BDD tests under `features/`)
+
+Configuration and logger module regression scenarios now live in their
+respective repositories. This repository keeps prosumer logger lifecycle and
+standalone-package integration scenarios in `features/prosumer_logger.feature`.
+
+For local development with sibling checkouts, install the standalone packages
+into the same virtual environment before running this repository:
+
+```bash
+python -m pip install -e ../rupert_config -e ../rupert_logger
+```
+
+For deployments that copy this repository to `site-packages/rupert_prosumer`,
+also install the standalone packages in that environment. Remove old
+`rupert_config.py` and `rupert_logger.py` files from both
+`site-packages/rupert_prosumer/` and its `rupert_prosumer/` subdirectory;
+otherwise they can shadow the standalone packages or preserve removed aliases.
 
 ## Configuration
 

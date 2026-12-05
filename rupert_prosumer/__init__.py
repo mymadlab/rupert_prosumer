@@ -1,8 +1,8 @@
-"""Public Rupert prosumer, configuration, and logging APIs."""
+"""Public Rupert prosumer APIs."""
 
 from typing import TYPE_CHECKING
 
-from ._exports import RupertConfig, RupertLogger, __getattr__
+from ._exports import __getattr__
 
 if TYPE_CHECKING:
 	from .rupert_prosumer import (
@@ -12,5 +12,5 @@ if TYPE_CHECKING:
 
 __all__ = [
 	'RupertProsumer', 'RupertProsumerAdminClient', 'AdminInitializationCleanupError',
-	'AdminInitializationError', 'ConfirmedDeliveryError', 'RupertConfig', 'RupertLogger',
+	'AdminInitializationError', 'ConfirmedDeliveryError',
 ]

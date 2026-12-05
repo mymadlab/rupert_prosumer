@@ -12,8 +12,8 @@ from beartype import beartype
 from confluent_kafka import Consumer, KafkaException, Producer
 from confluent_kafka.aio import AIOProducer
 from confluent_kafka.admin import AdminClient, NewTopic
-from .rupert_config import RupertConfig
-from .rupert_logger import RupertLogger
+from rupert_config import RupertConfig
+from rupert_logger import RupertLogger
 
 
 def _validate_topic_argument(topic: str) -> None:
